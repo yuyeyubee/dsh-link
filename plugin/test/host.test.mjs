@@ -1750,6 +1750,50 @@ test('an open remote question is offered to peers and answered by the first one'
   assert.equal(asked[0][1].callId, 'call-9')
 })
 
+test('the asking machine answers its own question while a peer holds the card', async () => {
+  const { host } = makeMirrorHost()
+  host.relay = { state: 'connected' }
+  const asked = []
+  // A peer that owns the mirror keeps the call open until its user answers; an
+  // unattended machine therefore holds the card without answering it.
+  const held = new Promise(() => {})
+  host.remoteCall = async (_peerId, method, params) => {
+    asked.push([method, params])
+    if (method === 'session.question') return held
+    return {}
+  }
+  const request = {
+    agent: { session: { id: 'session-local' } },
+    wait: { callId: 'call-1', timed: false },
+    questions: [{ id: 'q1', question: '继续吗？', options: [{ label: 'A' }, { label: 'B' }] }],
+  }
+  const result = await host.handlePeerQuestion(request, async () => ({ answers: [{ id: 'q1', selected: ['A'] }] }))
+  assert.deepEqual(result, { answers: [{ id: 'q1', selected: ['A'] }] }, 'the local card must answer even while a peer holds the question')
+  assert.ok(asked.some(([method]) => method === 'session.question'), 'the peer is still offered the question')
+  assert.ok(asked.some(([method]) => method === 'session.questionCancel'), 'the holding peer drops its card once the local user answers')
+})
+
+test('a question falls back to a peer when the local browser cannot answer', async () => {
+  const { host } = makeMirrorHost()
+  host.relay = { state: 'connected' }
+  let answerPeer
+  host.remoteCall = async (_peerId, method) => {
+    if (method === 'session.question') return new Promise((resolve) => { answerPeer = resolve })
+    return {}
+  }
+  const request = {
+    agent: { session: { id: 'session-local' } },
+    wait: { callId: 'call-1', timed: true },
+    questions: [{ id: 'q1', question: '继续吗？' }],
+  }
+  const pending = host.handlePeerQuestion(request, async () => {
+    throw Object.assign(new Error('no user-questions answerer accepted the request'), { code: 'NO_PROVIDER' })
+  })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  answerPeer({ answers: [{ id: 'q1', selected: ['B'] }] })
+  assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['B'] }] })
+})
+
 test('a relayed question reaches the peers only once', async () => {
   const { host } = makeMirrorHost()
   host.relay = { state: 'connected' }
@@ -1924,15 +1968,16 @@ test('a blocking question without a call id is still offered to peers', async ()
   assert.match(asked[0][1].questionId, /^session-remote:blocking-/)
 })
 
-test('a peer holding the question suppresses the local card', async () => {
+test('a holding peer still wins over an unanswered local card', async () => {
   const { host } = makeMirrorHost()
   host.relay = { state: 'connected' }
   let localCalls = 0
   // The peer owns the mirror and shows the card, so it answers only when its
-  // user decides: the call stays open past the grace window.
+  // user decides. The local card is raised at the same time, but its user never
+  // touches it, so the peer's answer is the one that settles the question.
   host.remoteCall = async (_peerId, method) => {
     if (method !== 'session.question') return {}
-    await new Promise((resolve) => setTimeout(resolve, 1_500))
+    await new Promise((resolve) => setTimeout(resolve, 200))
     return { answers: [{ id: 'q1', selected: ['B'] }] }
   }
   const result = await host.handlePeerQuestion({
@@ -1941,12 +1986,10 @@ test('a peer holding the question suppresses the local card', async () => {
     questions: [{ id: 'q1', question: '继续吗？', options: [{ label: 'A' }, { label: 'B' }] }],
   }, () => {
     localCalls += 1
-    return 'LOCAL'
+    return new Promise(() => {})
   })
   assert.deepEqual(result, { answers: [{ id: 'q1', selected: ['B'] }] })
-  // A second local card would be the same question on screen twice, and the
-  // peer's answer could never settle it.
-  assert.equal(localCalls, 0)
+  assert.equal(localCalls, 1, 'the asking machine always gets its own card')
 })
 
 test('the local card appears once every peer refuses', async () => {

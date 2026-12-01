@@ -34,7 +34,7 @@ export const name = 'dsh-link'
 export const inject = ['tools', 'systemPrompt', 'credentials']
 
 /** Version reported to peers and the Web UI. */
-const VERSION = '1.3.15'
+const VERSION = '1.3.16'
 /** On-disk config document version. */
 const CONFIG_VERSION = 1
 /** Same-origin API route used by the Client half. */
@@ -66,13 +66,6 @@ const QUESTION_TIMEOUT_MS = 10 * 60_000
  * normal path.
  */
 const QUESTION_BLOCKING_TIMEOUT_MS = 6 * 60 * 60_000
-/**
- * How long a question waits for the peers to accept or refuse it before the
- * local card may appear. A peer without a mirror refuses instantly; a peer that
- * owns the mirror answers nothing at all, which is how "it is showing the card"
- * is detected.
- */
-const PEER_QUESTION_GRACE_MS = 1_200
 /** Best-effort cancellation deadline for losing question peers. */
 const QUESTION_CANCEL_TIMEOUT_MS = 5_000
 /** Text caps that keep relay frames bounded. */
@@ -1351,9 +1344,10 @@ class LinkHost {
 
   /**
    * Waterfall answerer for `user-questions/request`. A question asked on this
-   * computer is offered to every online peer while the local answerers (the
-   * connected Web client bridge, other answer plugins) receive the same
-   * request through `next()`. The first side to answer decides.
+   * computer is raised on the local chain (the connected Web client bridge,
+   * other answer plugins) and offered to every online peer at the same time.
+   * The first side to answer decides; a peer that merely holds the card can no
+   * longer hide the asking machine's own card.
    *
    * This listener must be registered with `prepend`: the Web client bridge is
    * otherwise first in the waterfall and holds the question for the browser
@@ -1385,57 +1379,54 @@ class LinkHost {
       : `${sessionId}:blocking-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
     const abortError = () => request?.signal?.reason ?? peerQuestionError('remote question aborted', 'ASK_ABORTED')
     if (request?.signal?.aborted === true) throw abortError()
-    // A peer that owns the mirror keeps this call open until its user answers;
-    // that card *is* the question on screen. Presenting the local card at the
-    // same time would leave a second card nothing can settle once the peer
-    // answers, so the rest of the chain only runs when no peer holds it.
-    let outstanding = this.peers.length
-    const offered = this.offerQuestion({
+    // The person sitting at the asking machine must always see their own
+    // question: a peer that happens to hold a mirror card (an unattended laptop
+    // still counts as a holder) must never swallow the local card. So the
+    // shipped local chain is raised right away and the peer offer runs beside
+    // it; whichever side answers first settles the question.
+    const peerOffer = this.offerQuestion({
       questionId,
       sessionId,
       callId: typeof callId === 'string' ? callId : '',
       questions,
       timed: request?.wait?.timed === true,
       signal: request?.signal,
-    }, (count) => {
-      outstanding = count
-    }).catch(() => undefined)
+    }).then((answers) => ({ kind: 'peer', answers }), () => ({ kind: 'peer', answers: undefined }))
+    const localAnswerer = Promise.resolve()
+      .then(() => next())
+      .then((value) => ({ kind: 'local', value }), (error) => ({ kind: 'local-error', error }))
     // Resolves (never rejects) so a late abort cannot surface as an unhandled
     // rejection after this listener already returned.
     const aborted = new Promise((resolve) => {
       request?.signal?.addEventListener?.('abort', () => resolve({ kind: 'abort' }), { once: true })
     })
-    const gracing = new Promise((resolve) => {
-      const timer = setTimeout(() => resolve({ kind: 'grace' }), PEER_QUESTION_GRACE_MS)
-      timer.unref?.()
-    })
-    const first = await Promise.race([
-      offered.then((answers) => ({ kind: 'peer', answers })),
-      gracing,
-      aborted,
-    ])
+    const first = await Promise.race([peerOffer, localAnswerer, aborted])
     if (first.kind === 'abort') throw abortError()
-    if (first.kind === 'peer' && first.answers !== undefined) return { answers: first.answers }
-    // A peer answered nothing but replied nothing either: it is holding the
-    // card. Wait for that answer instead of stacking a local one on top.
-    if (outstanding > 0) {
-      const settled = await Promise.race([offered, aborted])
-      if (settled !== undefined && settled?.kind !== 'abort') return { answers: settled }
-      if (settled?.kind === 'abort') throw abortError()
+    if (first.kind === 'peer') {
+      if (first.answers !== undefined) return { answers: first.answers }
+      // Every peer gave up: the shipped chain is the only answerer left, so the
+      // local card already on screen (and every answerer behind it) runs last.
+      const local = await Promise.race([localAnswerer, aborted])
+      if (local.kind === 'abort') throw abortError()
+      if (local.kind === 'local-error') throw local.error
+      if (isQuestionAnswer(local.value)) {
+        this.cancelPeerOffers(questionId)
+        return local.value
+      }
+      throw peerQuestionError('no answerer accepted the question', 'NO_PROVIDER')
     }
-    // Every peer gave up: the shipped chain is the only answerer left, so the
-    // local card (and every answerer behind it) runs exactly as before.
-    const local = await Promise.race([
-      Promise.resolve().then(() => next()).then((value) => ({ kind: 'local', value }), (error) => ({ kind: 'local-error', error })),
-      aborted,
-    ])
-    if (local.kind === 'abort') throw abortError()
-    if (local.kind === 'local-error') throw local.error
-    if (isQuestionAnswer(local.value)) {
+    // The local chain settled first. It answered, or it has no answerer at all
+    // (for example no browser is attached); a peer can still hold the card, so
+    // wait for that answer before failing the question.
+    if (first.kind === 'local' && isQuestionAnswer(first.value)) {
       // The local user answered: let any peer that still shows the card drop it.
       this.cancelPeerOffers(questionId)
-      return local.value
+      return first.value
     }
+    const peer = await Promise.race([peerOffer, aborted])
+    if (peer.kind === 'abort') throw abortError()
+    if (peer.answers !== undefined) return { answers: peer.answers }
+    if (first.kind === 'local-error') throw first.error
     throw peerQuestionError('no answerer accepted the question', 'NO_PROVIDER')
   }
 
