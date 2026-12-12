@@ -34,7 +34,7 @@ export const name = 'dsh-link'
 export const inject = ['tools', 'systemPrompt', 'credentials']
 
 /** Version reported to peers and the Web UI. */
-const VERSION = '1.3.16'
+const VERSION = '1.3.17'
 /** On-disk config document version. */
 const CONFIG_VERSION = 1
 /** Same-origin API route used by the Client half. */
@@ -123,8 +123,6 @@ const MIRROR_EVENT_TYPES = new Set([
   'working-directory/change',
   'workspace/changes',
 ])
-/** How many recent remote Sessions are mirrored into one device workspace. */
-const MAX_MIRROR_SESSIONS = 10
 /** Mirror mapping format; v2 groups remote projects as separate workspaces. */
 const MIRROR_STORE_VERSION = 2
 /**
@@ -137,7 +135,9 @@ const MIRROR_STORE_VERSION = 2
  */
 const MIRROR_WRITER_VERSION = 3
 /** How often peers are re-listed while connected, in milliseconds. */
-const MIRROR_SYNC_INTERVAL_MS = 60_000
+const MIRROR_SYNC_INTERVAL_MS = 5_000
+/** Maximum background history requests shared by online peers. */
+const MIRROR_HISTORY_CONCURRENCY = 3
 /** How long one archive reconcile waits for a peer's archive baseline. */
 const ARCHIVE_SNAPSHOT_TIMEOUT_MS = 20_000
 /** Deadline for replaying one local mirror log while checking its format. */
@@ -902,7 +902,14 @@ class LinkHost {
     this.peerStateTimer = undefined
     this.archiveTimer = undefined
     this.mirrorSyncTimer = undefined
-    this.mirrorSyncing = false
+    this.mirrorSyncs = new Map()
+    this.mirrorMaintenance = undefined
+    this.mirrorHistoryQueue = new Map()
+    this.mirrorHistorySyncs = new Map()
+    this.mirrorHistoryUpdatedAt = new WeakMap()
+    this.mirrorRebuilding = new WeakSet()
+    this.mirrorGeneration = 0
+    this.mirrorStopped = false
     this.peerStateSyncing = false
     this.archiveSyncing = false
     this.mirrorArchiveStates = new Map()
@@ -1059,6 +1066,7 @@ class LinkHost {
   /** Open the relay with current credentials. */
   connectRelay() {
     this.closeRelay()
+    this.mirrorStopped = false
     if (!this.isConfigured()) {
       this.setState('unconfigured')
       return
@@ -1097,6 +1105,11 @@ class LinkHost {
 
   /** Close the relay without clearing credentials. */
   closeRelay() {
+    this.mirrorGeneration += 1
+    this.mirrorHistoryQueue.clear()
+    this.mirrorHistoryUpdatedAt = new WeakMap()
+    clearTimeout(this.mirrorSyncTimer)
+    this.mirrorSyncTimer = undefined
     if (this.relay !== undefined) {
       this.relay.stop()
       this.relay = undefined
@@ -1107,6 +1120,7 @@ class LinkHost {
 
   /** Stop everything; the plugin effect's cleanup uses this. */
   stop() {
+    this.mirrorStopped = true
     clearInterval(this.mirrorTimer)
     clearInterval(this.peerStateTimer)
     clearInterval(this.archiveTimer)
@@ -1922,7 +1936,6 @@ class LinkHost {
       .map(mapSessionSummary)
       .filter((item) => item !== undefined)
       .sort((left, right) => right.updatedAt - left.updatedAt)
-      .slice(0, 100)
     const missing = mapped.filter((item) => item.title.length === 0).map((item) => item.sessionId)
     if (missing.length > 0) {
       const titles = await this.titlesFor(missing)
@@ -2325,11 +2338,11 @@ class LinkHost {
 
   /** Defer one peer mirror sync shortly; coalesces presence bursts. */
   scheduleMirrorSync() {
-    if (this.mirrorSyncTimer !== undefined) return
+    if (this.mirrorStopped || this.mirrorSyncTimer !== undefined) return
     this.mirrorSyncTimer = setTimeout(() => {
       this.mirrorSyncTimer = undefined
       void this.syncMirrors()
-    }, 2_000)
+    }, 250)
     this.mirrorSyncTimer.unref?.()
   }
 
@@ -2742,25 +2755,78 @@ class LinkHost {
     this.peerStateTimer.unref?.()
   }
 
-  /** Mirror the recent Sessions of every online peer. */
+  /** Refresh peer directories independently, including while another peer is slow. */
   async syncMirrors() {
-    if (this.mirrorSyncing || this.relay === undefined || this.relay.state !== 'connected') return
-    this.mirrorSyncing = true
-    try {
-      for (const peer of [...this.peers]) {
-        try {
-          await this.syncPeerMirrors(peer)
-        } catch (error) {
-          this.log('warn', `dsh-link: mirror sync ${peer.name ?? peer.id}: ${errorMessage(error)}`)
-        }
+    if (this.mirrorStopped || this.relay?.state !== 'connected') return
+    await Promise.all([...this.peers].map(async (peer) => {
+      try {
+        await this.syncPeerMirrors(peer)
+      } catch (error) {
+        this.log('warn', `dsh-link: mirror sync ${peer.name ?? peer.id}: ${errorMessage(error)}`)
       }
-      await this.pruneOfflinePeerWorkspaces()
-      await this.rebuildCorruptMirrors().catch((error) => {
-        this.log('warn', `dsh-link: mirror rebuild: ${errorMessage(error)}`)
-      })
-      this.saveMirrorStore()
-    } finally {
-      this.mirrorSyncing = false
+    }))
+    if (this.mirrorStopped || this.relay?.state !== 'connected') return
+    // Maintenance has its own single flight, so log checks and repairs never
+    // prevent the next timer tick from discovering a peer's new Sessions.
+    if (this.mirrorMaintenance === undefined) {
+      this.mirrorMaintenance = this.pruneOfflinePeerWorkspaces()
+        .then(() => this.rebuildCorruptMirrors())
+        .catch((error) => {
+          this.log('warn', `dsh-link: mirror maintenance: ${errorMessage(error)}`)
+        })
+        .finally(() => {
+          this.saveMirrorStore()
+          this.mirrorMaintenance = undefined
+        })
+    }
+    await this.mirrorMaintenance
+  }
+
+  /** Queue changed history without delaying Session creation or attachment. */
+  queueMirrorHistory(peer, entry, remoteSessionId, running) {
+    if (this.mirrorStopped) return
+    const updatedAt = entry.updatedAt ?? 0
+    if (running) this.mirrorHistoryUpdatedAt.delete(entry)
+    else if (this.mirrorHistoryUpdatedAt.get(entry) === updatedAt) return
+    const localId = entry.localId
+    const active = this.mirrorHistorySyncs.get(localId)
+    if (active?.entry === entry && active.generation === this.mirrorGeneration
+      && active.updatedAt === updatedAt && active.running === running) return
+    this.mirrorHistoryQueue.set(localId, {
+      peer, entry, remoteSessionId, localId, updatedAt, running, generation: this.mirrorGeneration,
+    })
+    this.drainMirrorHistory()
+  }
+
+  /** Bound background requests and allow other histories to proceed after a failure. */
+  drainMirrorHistory() {
+    while (!this.mirrorStopped && this.mirrorHistorySyncs.size < MIRROR_HISTORY_CONCURRENCY) {
+      const available = [...this.mirrorHistoryQueue].find(([id]) => !this.mirrorHistorySyncs.has(id))
+      if (available === undefined) return
+      const [localId, job] = available
+      this.mirrorHistoryQueue.delete(localId)
+      const { peer, entry, remoteSessionId, updatedAt, generation } = job
+      if (generation !== this.mirrorGeneration || entry.localId !== localId
+        || this.mirrorForRemote(peer.id, remoteSessionId)?.entry !== entry
+        || this.mirrorRebuilding.has(entry)
+        || this.service('sessions')?.get(localId) === undefined) continue
+      this.mirrorHistorySyncs.set(localId, job)
+      void Promise.resolve()
+        .then(() => {
+          if (this.mirrorStopped || generation !== this.mirrorGeneration) return false
+          return this.syncMirrorHistory(peer, entry, remoteSessionId)
+        })
+        .then((synced) => {
+          if (synced !== false && !job.running && !this.mirrorStopped && generation === this.mirrorGeneration
+            && entry.localId === localId) this.mirrorHistoryUpdatedAt.set(entry, updatedAt)
+        })
+        .catch((error) => {
+          this.log('warn', `dsh-link: mirror history ${remoteSessionId}: ${errorMessage(error)}`)
+        })
+        .finally(() => {
+          this.mirrorHistorySyncs.delete(localId)
+          this.drainMirrorHistory()
+        })
     }
   }
 
@@ -2791,17 +2857,20 @@ class LinkHost {
   /** Append newly committed remote history to one live mirror Session. */
   async syncMirrorHistory(peer, entry, remoteSessionId, historySnapshot) {
     const session = this.service('sessions')?.get(entry.localId)
-    if (session === undefined) return
+    if (session === undefined || this.mirrorStopped) return false
+    const generation = this.mirrorGeneration
     const history = historySnapshot ?? await this.remoteCall(peer.id, 'session.history', {
       sessionId: remoteSessionId,
       maxMessages: 60,
     }, 30_000)
+    if (this.mirrorStopped || generation !== this.mirrorGeneration || entry.localId !== session.id) return false
     const records = (Array.isArray(history?.records) ? history.records : [])
       .filter((record) => record !== null && typeof record === 'object' && Number.isFinite(record.seq) && record.seq > (entry.remoteSeq ?? -1))
     if (records.length > 0) await this.enqueueMirrorAppend(entry, peer.id, records)
     if (typeof history?.title === 'string' && history.title.length > 0) {
       await this.renameMirror(session, entry, history.title)
     }
+    return records.every((record) => record.seq <= (entry.remoteSeq ?? -1))
   }
 
   /** Highest local Turn number already committed to one mirror Session. */
@@ -3823,15 +3892,35 @@ class LinkHost {
     return { workspace, key, directory }
   }
 
-  /** Mirror one peer's recent ordinary Sessions, grouped by its Projects. */
-  async syncPeerMirrors(peer) {
-    const info = await this.remoteCall(peer.id, 'device.info', {}, 15_000).catch(() => undefined)
-    const name = typeof info?.name === 'string' && info.name.length > 0 ? info.name : (peer.name ?? peer.id)
-    const list = await this.remoteCall(peer.id, 'session.list', {}, 20_000)
+  /** Serialize one peer's directory and retain refreshes requested during a slow pass. */
+  syncPeerMirrors(peer) {
+    if (this.mirrorStopped) return Promise.resolve()
+    const active = this.mirrorSyncs.get(peer.id)
+    if (active !== undefined) {
+      active.pending = true
+      return active.promise
+    }
+    const task = { pending: false, promise: undefined }
+    this.mirrorSyncs.set(peer.id, task)
+    task.promise = this.syncPeerMirrorDirectory(peer, this.mirrorGeneration).finally(() => {
+      this.mirrorSyncs.delete(peer.id)
+      this.saveMirrorStore()
+      if (task.pending && this.relay?.state === 'connected') this.scheduleMirrorSync()
+    })
+    return task.promise
+  }
+
+  /** Mirror all ordinary Sessions of one peer, grouped by its Projects. */
+  async syncPeerMirrorDirectory(peer, generation) {
+    const name = peer.name ?? peer.id
+    const [list, workspaceList] = await Promise.all([
+      this.remoteCall(peer.id, 'session.list', {}, 20_000),
+      this.remoteCall(peer.id, 'workspace.list', {}, 20_000).catch(() => undefined),
+    ])
+    if (this.mirrorStopped || generation !== this.mirrorGeneration) return
     const items = (Array.isArray(list?.items) ? list.items : [])
       .filter((item) => item !== null && typeof item === 'object' && typeof item.sessionId === 'string' && item.parentSessionId == null && item.blank !== true)
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
-    const selected = items.filter((item, index) => index < MAX_MIRROR_SESSIONS || item.running === true)
     const device = this.mirrors.devices[peer.id] ?? { name, workspaces: {}, sessions: {} }
     device.name = name
     device.workspaces = device.workspaces ?? {}
@@ -3839,18 +3928,13 @@ class LinkHost {
     delete device.workspaceId
     delete device.workspacePath
     this.mirrors.devices[peer.id] = device
-    if (selected.length === 0) return
+    if (items.length === 0) return
 
-    let remoteWorkspaces = []
-    try {
-      const workspaceList = await this.remoteCall(peer.id, 'workspace.list', {}, 20_000)
-      remoteWorkspaces = (Array.isArray(workspaceList?.items) ? workspaceList.items : [])
-        .filter((item) => item !== null && typeof item === 'object' && typeof item.workspaceId === 'string')
-    } catch {
-      remoteWorkspaces = []
-    }
+    const remoteWorkspaces = (Array.isArray(workspaceList?.items) ? workspaceList.items : [])
+      .filter((item) => item !== null && typeof item === 'object' && typeof item.workspaceId === 'string')
     const localByRemote = new Map()
     for (const remoteWorkspace of remoteWorkspaces) {
+      if (this.mirrorStopped || generation !== this.mirrorGeneration) return
       const ensured = await this.ensureRemoteProjectWorkspace(peer, name, device, remoteWorkspace)
       if (ensured !== undefined) localByRemote.set(remoteWorkspace.workspaceId, ensured)
     }
@@ -3860,9 +3944,8 @@ class LinkHost {
       fallback = await this.ensureRemoteProjectWorkspace(peer, name, device, undefined)
       return fallback
     }
-    // Restore every mirror hidden while this peer was offline before the
-    // recent-Session window is considered: rows outside the window used to be
-    // left archived forever.
+    // Restore cached rows using their saved user archive direction before
+    // refreshing the complete remote directory.
     await this.restoreHiddenMirrors(peer, device, ensureFallback)
 
     let localSummaries
@@ -3883,7 +3966,8 @@ class LinkHost {
       }
       return remoteArchived
     }
-    for (const item of selected) {
+    for (const item of items) {
+      if (this.mirrorStopped || generation !== this.mirrorGeneration) return
       const remoteSessionId = item.sessionId
       const remoteWorkspace = this.remoteWorkspaceOf(item, remoteWorkspaces)
       let target
@@ -3894,9 +3978,14 @@ class LinkHost {
         if (target === undefined) target = await this.ensureRemoteProjectWorkspace(peer, name, device, remoteWorkspace)
         if (target === undefined) target = await ensureFallback()
       }
+      if (this.mirrorStopped || generation !== this.mirrorGeneration) return
       if (target === undefined) continue
       let entry = device.sessions[remoteSessionId]
+      if (entry !== undefined && this.mirrorRebuilding.has(entry)) continue
       if (entry === undefined) {
+        // Resolve archive intent before registering the new mapping.
+        const archivedAtCreation = (await loadRemoteArchived()).has(remoteSessionId)
+        if (this.mirrorStopped || generation !== this.mirrorGeneration) return
         let localId = this.localMirrorId(peer.id, remoteSessionId)
         if (localIds.has(localId)) localId = `${localId}-${Date.now().toString(36)}`
         entry = {
@@ -3912,7 +4001,6 @@ class LinkHost {
         device.sessions[remoteSessionId] = entry
         // A new mirror adopts the remote archive state immediately, so an
         // archived remote Session never flashes into the local workspace.
-        const archivedAtCreation = (await loadRemoteArchived()).has(remoteSessionId)
         entry.archiveLocal = archivedAtCreation
         entry.archiveRemote = archivedAtCreation
         entry.archiveDesired = archivedAtCreation
@@ -3926,6 +4014,8 @@ class LinkHost {
         try {
           const created = await this.requireSessions().create({ workspaceId: target.workspace.id, sessionId: entry.localId })
           entry.remoteSeq = -1
+          this.mirrorHistoryUpdatedAt.delete(entry)
+          if (this.mirrorStopped || generation !== this.mirrorGeneration) return
           await target.workspace.attachSession(created.sessionId).catch(() => {})
           // A recreated mirror row starts unarchived; only the remembered user
           // direction may hide it again.
@@ -3953,7 +4043,7 @@ class LinkHost {
       this.touchMirrorLive(entry.localId, { running: item.running === true })
       if (live !== undefined) {
         await this.renameMirror(live, entry, typeof item.title === 'string' ? item.title : '')
-        await this.syncMirrorHistory(peer, entry, remoteSessionId)
+        this.queueMirrorHistory(peer, entry, remoteSessionId, item.running === true)
       }
     }
     // Two remote Sessions pointing at one local log make `mirrorForLocal`
@@ -3969,8 +4059,8 @@ class LinkHost {
    * Offline hiding archives every mirrored Session and drops the projected
    * Workspaces, so restoring one row has two parts: apply the direction the
    * user had (`archiveDesired`) and re-attach the Session to its Workspace.
-   * This walks every known mirror instead of only the recent-Session window,
-   * which is what left older rows archived after a reconnect.
+   * This also walks cached rows omitted from the current remote directory,
+   * so older rows retain their archive direction after a reconnect.
    */
   async restoreHiddenMirrors(peer, device, ensureFallback) {
     const registry = this.service('workspaceRegistry')
@@ -4170,7 +4260,7 @@ class LinkHost {
     }
   }
 
-  /** Ensure one specific remote Session has a local mirror (on demand for older rows). */
+  /** Ensure one specific remote Session has a local mirror. */
   async ensureMirrorSession(deviceRef, remoteSessionId) {
     const peer = this.resolvePeer(deviceRef)
     const remoteId = this.requireSessionId(remoteSessionId)
@@ -4187,12 +4277,13 @@ class LinkHost {
     if (after !== undefined) {
       return { localSessionId: after.entry.localId, workspaceId: after.entry.workspaceId ?? '', title: after.entry.title ?? '' }
     }
-    throw new LinkError('not-found', `远程会话 ${remoteId} 不在最近镜像范围内`)
+    throw new LinkError('not-found', `远程会话 ${remoteId} 未出现在设备当前的会话列表中`)
   }
 
   /** Rebuild one mirror Session so its history uses native tool events. */
   async rebuildMirrorSession(deviceId, device, remoteSessionId, entry) {
-    if (entry === null || typeof entry !== 'object' || typeof entry.localId !== 'string') return false
+    if (this.mirrorStopped || entry === null || typeof entry !== 'object' || typeof entry.localId !== 'string') return false
+    const generation = this.mirrorGeneration
     const registry = this.service('workspaceRegistry')
     const sessions = this.requireSessions()
     const mapping = device.workspaces?.[entry.workspaceId]
@@ -4211,6 +4302,7 @@ class LinkHost {
       this.log('warn', `dsh-link: mirror rebuild source ${remoteSessionId} unavailable; keeping ${entry.localId}: ${errorMessage(error)}`)
       return false
     }
+    if (this.mirrorStopped || generation !== this.mirrorGeneration) return false
     const base = this.localMirrorId(deviceId, remoteSessionId)
     const nextLocalId = `${base}-${Date.now().toString(36)}`
     const oldLocalId = entry.localId
@@ -4231,16 +4323,22 @@ class LinkHost {
     // Bind the temporary id before Session creation: a Session created inside a
     // mirror Workspace fires `session/created`, and that hook must not bind it
     // to a second remote Session.
+    this.mirrorRebuilding.add(entry)
+    this.mirrorRebuilding.add(nextEntry)
     device.sessions[remoteSessionId] = nextEntry
     try {
       const created = await sessions.create({ workspaceId: workspace.id, sessionId: nextLocalId })
+      if (this.mirrorStopped || generation !== this.mirrorGeneration) throw new Error('mirror rebuild interrupted by relay change')
       const createdId = typeof created?.sessionId === 'string' ? created.sessionId : nextLocalId
       if (createdId !== nextLocalId) nextEntry.localId = createdId
       const local = this.service('sessions')?.get(createdId)
       if (local === undefined) throw new Error('rebuilt mirror Session did not enter the local Session store')
       await workspace.attachSession(createdId)
-      await this.syncMirrorHistory(peer, nextEntry, remoteSessionId, history)
+      if (this.mirrorStopped || generation !== this.mirrorGeneration) throw new Error('mirror rebuild interrupted by relay change')
+      const synced = await this.syncMirrorHistory(peer, nextEntry, remoteSessionId, history)
+      if (!synced) throw new Error('rebuilt mirror history did not finish')
       const corrupt = await this.mirrorLogCorrupt(createdId)
+      if (this.mirrorStopped || generation !== this.mirrorGeneration) throw new Error('mirror rebuild interrupted by relay change')
       if (corrupt !== false) {
         throw new Error(corrupt === true ? 'rebuilt mirror log is still corrupt' : 'rebuilt mirror log could not be verified')
       }
@@ -4268,6 +4366,9 @@ class LinkHost {
       device.sessions[remoteSessionId] = entry
       this.log('warn', `dsh-link: mirror rebuild ${remoteSessionId}: ${errorMessage(error)}`)
       return false
+    } finally {
+      this.mirrorRebuilding.delete(entry)
+      this.mirrorRebuilding.delete(nextEntry)
     }
   }
 

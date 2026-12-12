@@ -60,7 +60,9 @@
 1. 每台在线电脑按远程 Workspace 在 `~/.dsh/dsh-link/mirrors/<deviceId>/ws-<workspaceId>/`
    建真实目录并注册为工作区 `[远程] <远程项目名> · <设备名>`；没有归属项目的会话进
    `~/.dsh/dsh-link/mirrors/<deviceId>/_other/`，标题为 `[远程] 其他 · <设备名>`；
-2. 为最近 10 个非子代理远程会话创建本机镜像会话（`session-dshlink-<hash>`），把远程
+2. 为全部非空、非子代理远程会话创建本机镜像会话（`session-dshlink-<hash>`），包括已完成
+   会话。目录每 5 秒刷新，各设备独立同步。历史下载在后台最多并发 3 条，按更新时间去重，
+   失败后自动重试，运行结束时补拉最终记录。历史同步把远程
    `session.history` 映射成 DSH 原生事件（`turn/start`、`user/message`、`step/start`、
    `assistant/message`、`tool/call`、`tool/result`、`step/end`、`turn/end`）。工具调用保留原生
    `turn`/`step`/`callId`/`arguments` 与结果消息，因此复用 DSH 原生工具卡片（默认折叠），
@@ -213,7 +215,7 @@ dsh-link/
 
 - 个人自用设计，没有多租户、角色、审计；token 即全部权限。
 - relay 不做离线消息队列：目标电脑没开 DSH 时，远程调用立即失败。
-- 远程会话是镜像：每台电脑只同步最近 10 个非子代理会话；远程删除不会自动删除本地镜像。
+- 每台电脑同步全部非空、非子代理远程会话的镜像。远程删除后，本地镜像继续保留。
 - 镜像中的远程工具调用/结果复用 DSH 原生工具卡片（默认折叠）；升级前已同步的历史仍保留
   旧版文本形式，只有新同步的内容使用原生事件。附件上传、权限弹窗等完整 DSH UI 仍要到
   目标电脑本地操作。

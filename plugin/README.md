@@ -4,7 +4,7 @@
 Android App 连接这些电脑。完整项目、relay 部署、Android App 与使用说明见
 [仓库根目录 README](../README.md)；协议契约见 [`../protocol/PROTOCOL.md`](../protocol/PROTOCOL.md)。
 
-插件版本 **1.3.16**，协议 **v1**。
+插件版本 **1.3.17**，协议 **v1**。
 
 ## 安装
 
@@ -19,7 +19,9 @@ Android App 连接这些电脑。完整项目、relay 部署、Android App 与�
 - 设置 → 跨设备 出现配对页；
 - 有在线电脑时，左侧「工作区」出现 `[远程] …` 分组。
 
-更新插件代码后若没生效：在「设置 → 插件」里把 dsh-link 关闭再打开，或重启 DSH。
+更新后，在「设置 → 插件」里把 dsh-link 关闭再打开，或重启 DSH。两端都更新到 1.3.17 后，设置页会显示对应版本。
+
+在线时每 5 秒刷新全部非空、非子代理会话，包括已完成会话。会话先注册到侧栏，历史记录在后台最多并发下载 3 条，失败后自动重试。连接和设备变化使用 250 毫秒合并延迟，目录刷新与各设备独立进行。
 
 ## 配对
 
@@ -115,7 +117,7 @@ dshlink1.<base64url({"v":1,"u":"wss://...:8443","t":"..."})>
 ## 开发与测试
 
 ```bash
-cd plugin && node --test test/     # 纯 Node 单元测试（Host 半）
+cd plugin && node --test test/helpers.test.mjs test/host.test.mjs  # 纯 Node 单元测试
 ```
 
 详细协议见 [`../protocol/PROTOCOL.md`](../protocol/PROTOCOL.md) 或

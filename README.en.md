@@ -3,7 +3,7 @@
 > One private relay of your own connects **DeepSeek Harness (DSH)** installations on several computers and an **Android phone** into a private space that belongs only to you: browse and drive another computer's DSH Sessions from this one, let the local agent steer a remote DSH with tools, and use voice input on the phone while recognition stays on the target computer.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Plugin](https://img.shields.io/badge/plugin-1.3.16-brightgreen)
+![Plugin](https://img.shields.io/badge/plugin-1.3.17-brightgreen)
 ![Protocol](https://img.shields.io/badge/protocol-v1-blue)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-3ddc84)
 
@@ -169,7 +169,7 @@ After pairing, **Workspaces** in the DSH sidebar looks like:
 - Click a remote Session to open it in the **native DSH conversation**: the header shows `Remote · <device>`, messages/tool calls/results/turns render natively, and tool calls collapse into native tool cards.
 - Remote replies stream token by token while the remote turn generates; turn it off in **Settings → Cross-device → Streaming output** (below).
 - Typing into the native composer forwards the prompt to that computer and appends the reply here; the local model is gated off, so it will not answer a second time.
-- Each computer mirrors its **10 most recent** non-subagent Sessions (running ones are kept even beyond that), grouped by remote project. New remote Sessions appear within about 60 seconds and opening one immediately pulls the latest records.
+- Each computer mirrors **all non-empty, non-subagent Sessions**, including completed ones, grouped by remote project. Connected peers refresh their directories every 5 seconds, with a 250 ms coalescing delay for connection and presence changes. History downloads run in the background with at most 3 concurrent requests. Opening a Session immediately pulls its latest records.
 - **Offline computers keep their cached remote Workspaces and mirror history**; temporary disconnection or a missing mapping no longer auto-archives local mirror Sessions. When the peer returns, existing mirror ids are reused and assigned to their current projects.
 - **Creating a Session inside a remote group** creates the Session on that computer; its first prompt and every reply run there.
 - **Archive syncs both ways**: a user-initiated archive here reaches the remote, and a user-initiated remote archive updates the mirror. A peer going offline or a temporarily missing mapping is not treated as archive intent; legacy temporary offline archives are restored from the saved user direction, and failed pushes retry on the next pass.
@@ -282,7 +282,7 @@ The plugin never edits the profile's `cordis.patch.yml`; the settings page talks
 ## Known limits
 
 - The relay keeps no offline queue: remote calls fail immediately when the target computer is not running DSH.
-- Remote Sessions are **mirrors**: each computer mirrors its 10 most recent non-subagent Sessions (running ones kept); deleting a Session remotely does not remove the local mirror workspace entry.
+- Each computer keeps **mirrors** of all non-empty, non-subagent remote Sessions, including completed ones. Local mirrors remain available after remote deletion.
 - Mirrors reuse native DSH tool cards; attachments, approval prompts and the rest of the full DSH UI still require the target computer.
 - Mirrors created before 1.1.0 keep the old text-style history; run `link_debug what=rebuild-mirrors` to rebuild them (old mirrors are archived, new ones replay remote history).
 - Sending from the native composer uses "gate the local step, forward the prompt": the local turn ends blocked and the remote reply is appended afterwards; wait for a reply before sending again.
@@ -303,8 +303,8 @@ See [docs/faq.md](docs/faq.md) for common questions, including:
 ## Development and verification
 
 ```bash
-# Plugin Host half (pure Node tests, 29 cases)
-cd plugin && node --test test/
+# Plugin Host half (pure Node tests)
+cd plugin && node --test test/helpers.test.mjs test/host.test.mjs
 
 # relay (protocol suite against the public WSS endpoint)
 cd relay && npm install && node test-client.mjs
@@ -325,6 +325,7 @@ Deeper design notes live in [docs/architecture.md](docs/architecture.md); instal
 
 | Component | Version | Notes |
 | --- | --- | --- |
+| DSH Link plugin | 1.3.17 | Fixes slow sidebar updates and missing completed Sessions. Mirrors all ordinary Sessions, removes the 10-mirror and 100-export caps, and refreshes directories every 5 seconds. Background history downloads use at most 3 concurrent requests and retry failures. Each peer refreshes independently, running-to-completed transitions pull final records, and stale responses are discarded after disconnection. |
 | DSH Link plugin | 1.3.16 | Fixes the asking computer not seeing its own question: whenever another online computer held the same question card (even an unattended one), the local native card stayed suppressed, so the person asking saw no card at all; the local card now opens immediately and races the peer card — the first answer wins, and a local answer tells the other computers to drop their card. |
 | DSH Link plugin | 1.3.15 | Fixes new messages only queueing behind a busy remote turn: forwarded prompts always use steering, which the remote absorbs at its next step boundary and which starts a turn when idle; the old state probe no longer downgrades to queue, and queue is only a fallback for a peer that refuses steering. |
 | DSH Link plugin | 1.3.14 | Fixes later rounds in a multi-turn conversation losing your own message: de-duplication now looks only at the open Turn (the same sentence in a later Turn is a new message), and sends from the plugin panel go through the mirror writer instead of calling the peer directly and skipping the local record. |

@@ -8,7 +8,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-link-test-'))
+const originalDshHome = process.env.DSH_HOME
+const testDshHome = mkdtempSync(join(tmpdir(), 'dsh-link-test-'))
+process.env.DSH_HOME = testDshHome
+test.after(() => {
+  rmSync(testDshHome, { recursive: true, force: true })
+  if (originalDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = originalDshHome
+})
 
 const {
   apply,
@@ -1295,8 +1302,8 @@ test('reconnect restores every mirror hidden while the peer was offline', async 
   host.syncMirrorHistory = async () => {}
   for (const session of sessions) services.liveSessions.set(session.localId, makeFakeSession(session.localId))
   await host.syncPeerMirrors(host.peers[0])
-  // Only the ten most recent Sessions are mirrored/refreshed, but every hidden
-  // row is restored and re-attached to its Workspace.
+  // Every hidden row is restored and re-attached to its Workspace before
+  // the complete directory is refreshed.
   assert.equal(new Set(attached).size, sessions.length)
   for (const session of sessions) {
     assert.equal(registry.archived.has(session.localId), false, `${session.localId} should be restored`)
@@ -2278,4 +2285,331 @@ test('an unlocalizable remote image keeps a readable placeholder', async () => {
   const message = session.events.find((event) => event.type === 'user/message')
   assert.equal(message.data.content[0].type, 'text')
   assert.equal(message.data.content[0].text, '[图片 ×1]')
+})
+
+/** A live mirror directory with controllable remote responses. */
+function makeDirectoryHost(items) {
+  const services = makeServices()
+  const attached = new Map()
+  services.sessionController.list = async () => ({
+    items: [...services.liveSessions.keys()].map((sessionId) => ({ sessionId, updatedAt: 1 })),
+  })
+  services.sessionController.create = async ({ sessionId }) => {
+    services.liveSessions.set(sessionId, makeFakeSession(sessionId))
+    return { sessionId }
+  }
+  const host = makeHost(services)
+  host.saveMirrorStore = () => {}
+  host.syncMirrorHistory = async () => {}
+  host.remoteCall = async (_peerId, method) => {
+    if (method === 'session.list') return { items }
+    if (method === 'workspace.list') return { items: [
+      { workspaceId: 'ws-one', path: '/remote/one' },
+      { workspaceId: 'ws-two', path: '/remote/two' },
+    ] }
+    if (method === 'workspace.snapshot') return { archivedSessionIds: [] }
+    return {}
+  }
+  host.ensureRemoteProjectWorkspace = async (_peer, _name, _device, remoteWorkspace) => {
+    const key = remoteWorkspace?.workspaceId ?? ''
+    return {
+      key,
+      directory: `/tmp/mirror/${key}`,
+      workspace: { id: `local-${key}`, attachSession: async (id) => { attached.set(id, key) } },
+    }
+  }
+  return { host, services, attached }
+}
+
+const nextEventLoop = () => new Promise(setImmediate)
+
+test('directory sync exports ordinary sessions beyond 100 newer mirrors', async () => {
+  const services = makeServices()
+  const host = makeHost(services)
+  const mirrors = Array.from({ length: 105 }, (_, index) => ({
+    sessionId: `mirror-${index}`, cwd: host.mirrorDirFor('dev_peer'), updatedAt: 1000 + index,
+  }))
+  const ordinary = Array.from({ length: 35 }, (_, index) => ({
+    sessionId: `ordinary-${index}`, cwd: '/tmp/project', updatedAt: index,
+  }))
+  services.sessionController.list = async () => ({ items: [...mirrors, ...ordinary] })
+  const exported = await host.remoteSessionList()
+  assert.equal(exported.length, ordinary.length)
+  assert.deepEqual(new Set(exported.map((item) => item.sessionId)), new Set(ordinary.map((item) => item.sessionId)))
+})
+
+test('directory sync registers all completed sessions while history is pending', async (t) => {
+  const items = Array.from({ length: 40 }, (_, index) => ({
+    sessionId: `done-${index}`, title: `完成会话 ${index}`, updatedAt: 100 - index,
+    cwd: index % 2 === 0 ? '/remote/one' : '/remote/two', running: false,
+  }))
+  items.push({ sessionId: 'old-running', updatedAt: 0, cwd: '/remote/one', running: true })
+  items.push({ sessionId: 'child', parentSessionId: 'done-0', updatedAt: 200 })
+  items.push({ sessionId: 'blank', blank: true, updatedAt: 200 })
+  const { host, attached } = makeDirectoryHost(items)
+  t.after(() => host.stop())
+  const history = Promise.withResolvers()
+  host.syncMirrorHistory = async () => history.promise
+  let finished = false
+  const sync = host.syncPeerMirrors(host.peers[0]).then(() => { finished = true })
+  await nextEventLoop()
+  const finishedBeforeHistory = finished
+  const registeredBeforeHistory = attached.size
+  history.resolve()
+  await sync
+  assert.equal(finishedBeforeHistory, true)
+  assert.equal(registeredBeforeHistory, 41)
+  assert.equal(host.mirrors.devices.dev_peer.sessions.child, undefined)
+  assert.equal(host.mirrors.devices.dev_peer.sessions.blank, undefined)
+  assert.deepEqual(new Set(attached.values()), new Set(['ws-one', 'ws-two']))
+})
+
+test('directory sync bounds history concurrency, deduplicates and retries failures', async (t) => {
+  const items = Array.from({ length: 8 }, (_, index) => ({
+    sessionId: `history-${index}`, title: `历史 ${index}`, updatedAt: 1, cwd: '/remote/one',
+  }))
+  const { host } = makeDirectoryHost(items)
+  t.after(() => host.stop())
+  const release = Promise.withResolvers()
+  const calls = new Map()
+  let active = 0
+  let maximum = 0
+  host.syncMirrorHistory = async (_peer, _entry, remoteId) => {
+    calls.set(remoteId, (calls.get(remoteId) ?? 0) + 1)
+    active += 1
+    maximum = Math.max(maximum, active)
+    await release.promise
+    active -= 1
+    if (remoteId === 'history-0' && calls.get(remoteId) === 1) throw new Error('模拟历史请求超时')
+  }
+  const firstSync = host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  const registered = Object.keys(host.mirrors.devices.dev_peer.sessions).length
+  const initialMaximum = maximum
+  release.resolve()
+  await firstSync.catch(() => {})
+  await nextEventLoop()
+  assert.equal(registered, 8)
+  assert.equal(initialMaximum, 3)
+  assert.equal(maximum, 3)
+  await host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  assert.equal(calls.get('history-0'), 2)
+  assert.equal(calls.get('history-1'), 1)
+  items[1].updatedAt = 2
+  await host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  assert.equal(calls.get('history-1'), 2)
+  assert.equal(calls.get('history-2'), 1)
+})
+
+test('directory sync refreshes fast peers during a slow peer and coalesces reruns', async (t) => {
+  const { host } = makeDirectoryHost([])
+  t.after(() => host.stop())
+  host.relay = { state: 'connected', stop() {} }
+  host.peers.push({ id: 'dev_fast', name: '快设备' })
+  host.pruneOfflinePeerWorkspaces = async () => {}
+  host.rebuildCorruptMirrors = async () => {}
+  const release = Promise.withResolvers()
+  const calls = new Map()
+  let scheduled = 0
+  host.scheduleMirrorSync = () => { scheduled += 1 }
+  host.remoteCall = async (peerId, method) => {
+    if (method === 'session.list') {
+      calls.set(peerId, (calls.get(peerId) ?? 0) + 1)
+      if (peerId === 'dev_peer') await release.promise
+    }
+    return { items: [] }
+  }
+  const first = host.syncMirrors()
+  await nextEventLoop()
+  const second = host.syncMirrors()
+  await nextEventLoop()
+  const fastCallsBeforeRelease = calls.get('dev_fast')
+  const slowCallsBeforeRelease = calls.get('dev_peer')
+  release.resolve()
+  await Promise.all([first, second])
+  assert.equal(fastCallsBeforeRelease, 2)
+  assert.equal(slowCallsBeforeRelease, 1)
+  assert.equal(scheduled, 1)
+})
+
+test('directory sync polls every five seconds with a short coalesced delay', (t) => {
+  const { host } = makeDirectoryHost([])
+  host.relay = { state: 'connected', stop() {} }
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+  t.after(() => host.stop())
+  let count = 0
+  host.syncMirrors = async () => { count += 1 }
+  host.startMirrorTimer()
+  t.mock.timers.tick(5000)
+  t.mock.timers.tick(250)
+  assert.equal(count, 1)
+  host.scheduleMirrorSync()
+  host.scheduleMirrorSync()
+  t.mock.timers.tick(250)
+  assert.equal(count, 2)
+  host.stop()
+  t.mock.timers.tick(10000)
+  assert.equal(count, 2)
+})
+
+
+test('directory sync pulls final history when running ends at the same timestamp', async (t) => {
+  const item = { sessionId: 'running', title: '运行状态', updatedAt: 1, cwd: '/remote/one', running: false }
+  const { host } = makeDirectoryHost([item])
+  t.after(() => host.stop())
+  let calls = 0
+  host.syncMirrorHistory = async () => { calls += 1 }
+  await host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  item.running = true
+  await host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  item.running = false
+  await host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  assert.equal(calls, 3)
+  await host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  assert.equal(calls, 3)
+})
+
+test('directory sync keeps an updated history request queued during an active request', async (t) => {
+  const item = { sessionId: 'changing', title: '更新中', updatedAt: 1, cwd: '/remote/one' }
+  const { host } = makeDirectoryHost([item])
+  t.after(() => host.stop())
+  const release = Promise.withResolvers()
+  const calls = []
+  host.syncMirrorHistory = async (_peer, entry) => {
+    calls.push(entry.updatedAt)
+    await release.promise
+  }
+  await host.syncPeerMirrors(host.peers[0])
+  item.updatedAt = 2
+  await host.syncPeerMirrors(host.peers[0])
+  assert.deepEqual(calls, [1])
+  release.resolve()
+  await nextEventLoop()
+  assert.deepEqual(calls, [1, 2])
+  await host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  assert.deepEqual(calls, [1, 2])
+})
+
+test('directory sync discards history received after the relay closes', async (t) => {
+  const { host, services } = makeDirectoryHost([
+    { sessionId: 'stale', title: '断线前', updatedAt: 1, cwd: '/remote/one' },
+  ])
+  t.after(() => host.stop())
+  await host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  host.syncMirrorHistory = LinkHost.prototype.syncMirrorHistory
+  const release = Promise.withResolvers()
+  host.remoteCall = async () => release.promise
+  const entry = host.mirrors.devices.dev_peer.sessions.stale
+  const session = services.liveSessions.get(entry.localId)
+  const sync = host.syncMirrorHistory(host.peers[0], entry, 'stale')
+  host.closeRelay()
+  release.resolve({ records: [{ kind: 'user', seq: 1, time: 1, text: '旧连接响应' }] })
+  assert.equal(await sync, false)
+  assert.equal(session.events.length, 0)
+  assert.equal(entry.remoteSeq, -1)
+})
+
+test('directory sync drops pending work when stopped or reconnected', async (t) => {
+  const { host } = makeDirectoryHost([
+    { sessionId: 'stale', title: '待同步', updatedAt: 1, cwd: '/remote/one' },
+  ])
+  t.after(() => host.stop())
+  await host.syncPeerMirrors(host.peers[0])
+  await nextEventLoop()
+  const entry = host.mirrors.devices.dev_peer.sessions.stale
+  let calls = 0
+  host.syncMirrorHistory = async () => { calls += 1 }
+  entry.updatedAt = 2
+  host.queueMirrorHistory(host.peers[0], entry, 'stale', false)
+  host.closeRelay()
+  await nextEventLoop()
+  assert.equal(calls, 0)
+  host.queueMirrorHistory(host.peers[0], entry, 'stale', false)
+  await nextEventLoop()
+  assert.equal(calls, 1)
+  entry.updatedAt = 3
+  host.queueMirrorHistory(host.peers[0], entry, 'stale', false)
+  host.stop()
+  await nextEventLoop()
+  assert.equal(calls, 1)
+})
+
+
+test('directory sync discards a snapshot received after the relay closes', async (t) => {
+  const { host, services, attached } = makeDirectoryHost([
+    { sessionId: 'stale-snapshot', title: '断线前的目录', updatedAt: 1, cwd: '/remote/one' },
+  ])
+  t.after(() => host.stop())
+  const remoteCall = host.remoteCall.bind(host)
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  host.remoteCall = async (peerId, method, params, timeout) => {
+    if (method === 'workspace.snapshot') {
+      started.resolve()
+      return release.promise
+    }
+    return remoteCall(peerId, method, params, timeout)
+  }
+  const sync = host.syncPeerMirrors(host.peers[0])
+  await started.promise
+  host.closeRelay()
+  release.resolve({ archivedSessionIds: [] })
+  await sync
+  assert.equal(services.liveSessions.size, 0)
+  assert.equal(attached.size, 0)
+  assert.equal(host.mirrors.devices.dev_peer.sessions['stale-snapshot'], undefined)
+})
+
+test('directory sync preserves the original mirror when a rebuild connection changes', async (t) => {
+  for (const stage of ['history', 'create']) {
+    await t.test(stage, async () => {
+      const services = makeServices()
+      const registry = makeArchiveRegistry()
+      registry.get = (workspaceId) => workspaceId === 'ws-local'
+        ? { id: workspaceId, attachSession: async () => {} }
+        : undefined
+      services.workspaceRegistry = registry
+      services.liveSessions.set('session-old-local', makeFakeSession('session-old-local'))
+      services.sessions.events = async () => ({ records: [] })
+      const host = makeHost(services)
+      host.saveMirrorStore = () => {}
+      let creates = 0
+      services.sessionController.create = async (request) => {
+        creates += 1
+        services.liveSessions.set(request.sessionId, makeFakeSession(request.sessionId))
+        if (stage === 'create') host.closeRelay()
+        return { sessionId: request.sessionId }
+      }
+      host.remoteCall = async () => {
+        if (stage === 'history') host.closeRelay()
+        return { records: [], title: '旧连接历史' }
+      }
+      const entry = {
+        localId: 'session-old-local', workspaceId: 'ws-remote',
+        archiveLocal: false, archiveRemote: false, archiveDesired: false,
+      }
+      const device = {
+        name: '出差笔记本',
+        workspaces: { 'ws-remote': { localWorkspaceId: 'ws-local' } },
+        sessions: { 'session-remote': entry },
+      }
+      try {
+        assert.equal(await host.rebuildMirrorSession('dev_peer', device, 'session-remote', entry), false)
+        assert.equal(creates, stage === 'create' ? 1 : 0)
+        assert.equal(entry.localId, 'session-old-local')
+        assert.equal(device.sessions['session-remote'], entry)
+        assert.equal(registry.archived.has('session-old-local'), false)
+      } finally {
+        host.stop()
+      }
+    })
+  }
 })
