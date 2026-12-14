@@ -3,7 +3,7 @@
 > One private relay of your own connects **DeepSeek Harness (DSH)** installations on several computers and an **Android phone** into a private space that belongs only to you: browse and drive another computer's DSH Sessions from this one, let the local agent steer a remote DSH with tools, and use voice input on the phone while recognition stays on the target computer.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Plugin](https://img.shields.io/badge/plugin-1.3.17-brightgreen)
+![Plugin](https://img.shields.io/badge/plugin-1.3.18-brightgreen)
 ![Protocol](https://img.shields.io/badge/protocol-v1-blue)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-3ddc84)
 
@@ -325,6 +325,7 @@ Deeper design notes live in [docs/architecture.md](docs/architecture.md); instal
 
 | Component | Version | Notes |
 | --- | --- | --- |
+| DSH Link plugin | 1.3.18 | Removes the standalone **Cross-device** entry and manager page from the sidebar. The **Settings → Cross-device** page, remote workspace mirrors, Session status and settings controls remain. |
 | DSH Link plugin | 1.3.17 | Fixes slow sidebar updates and missing completed Sessions. Mirrors all ordinary Sessions, removes the 10-mirror and 100-export caps, and refreshes directories every 5 seconds. Background history downloads use at most 3 concurrent requests and retry failures. Each peer refreshes independently, running-to-completed transitions pull final records, and stale responses are discarded after disconnection. |
 | DSH Link plugin | 1.3.16 | Fixes the asking computer not seeing its own question: whenever another online computer held the same question card (even an unattended one), the local native card stayed suppressed, so the person asking saw no card at all; the local card now opens immediately and races the peer card — the first answer wins, and a local answer tells the other computers to drop their card. |
 | DSH Link plugin | 1.3.15 | Fixes new messages only queueing behind a busy remote turn: forwarded prompts always use steering, which the remote absorbs at its next step boundary and which starts a turn when idle; the old state probe no longer downgrades to queue, and queue is only a fallback for a peer that refuses steering. |

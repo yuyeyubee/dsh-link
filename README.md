@@ -3,7 +3,7 @@
 > 用一台你自己的公网 relay，把多台电脑上的 **DeepSeek Harness（DSH）** 和 **Android 手机** 连成一个只属于你的私有空间：在这台电脑上直接看到、打开、操作另一台电脑的 DSH 会话；本机 AI 也能用工具驱动远程 DSH；手机可以连接多台电脑，并用语音输入把话发到指定电脑、由那台电脑本地识别后把文字传回手机。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Plugin](https://img.shields.io/badge/plugin-1.3.17-brightgreen)
+![Plugin](https://img.shields.io/badge/plugin-1.3.18-brightgreen)
 ![Protocol](https://img.shields.io/badge/protocol-v1-blue)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-3ddc84)
 
@@ -330,6 +330,7 @@ node tools/probe-client.mjs --pairing-file ~/.dsh/dsh-link/pairing-code.txt --me
 
 | 组件 | 版本 | 说明 |
 | --- | --- | --- |
+| DSH Link 插件 | 1.3.18 | 移除左侧栏的独立「跨设备」入口及其管理页；保留「设置 → 跨设备」配对页、远程工作区镜像、会话状态与设置入口。 |
 | DSH Link 插件 | 1.3.17 | 修复侧栏会话更新慢及已完成会话缺失。同步全部普通会话，移除 10 条镜像和 100 条导出截断，每 5 秒刷新目录。历史下载最多并发 3 条，失败后重试，目录和各设备独立刷新，运行结束补拉最终记录，断线后丢弃旧响应。|
 | DSH Link 插件 | 1.3.16 | 修复发起提问的电脑收不到自己的提问：此前只要还有另一台在线电脑持有同一张提问卡片（哪怕那台电脑无人作答），本机的原生卡片就会被一直压住，问问题的人在本机看不到任何卡片；现在本机卡片立即弹出，并与远程卡片竞争，谁先回答谁生效，本机作答后会通知其他电脑撤掉卡片。|
 | DSH Link 插件 | 1.3.15 | 修复远程正忙时新消息只能排队、无法插入：转发的提示一律用「插入」（steer），远端在下一步边界就吸收，空闲时则直接开启回合；不再按状态探测结果退化成排队，只有对端拒绝插入时才回退排队。|
