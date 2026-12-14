@@ -4451,7 +4451,6 @@ window.__ModuleLoader__.load({
         }), 'dsh-link: locale dictionaries')
 
         const t = ctx.locale.bind(NS)
-        const Workspace = createWorkspace(ctx, t)
         const SettingsPage = createSettingsPage(ctx, t)
         const RemoteBadge = createRemoteBadge(t)
         const RemoteStatusDot = createRemoteStatusDot(t)
@@ -4563,18 +4562,9 @@ window.__ModuleLoader__.load({
           }
         }, 'dsh-link: question auto open')
 
-        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist',
-          id: 'dsh-link',
-          order: 20,
-          label: () => t('panel'),
-        }, PanelIcon))
-
-        ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main',
-          key: 'dsh-link',
-        }, Workspace))
-
+        // Intentionally do not register the `sidebar.panellist` entry or its
+        // `main` page: the standalone "跨设备" sidebar menu is removed here.
+        // Remote Session decorations, settings, and overlays still register below.
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'dsh-link',
